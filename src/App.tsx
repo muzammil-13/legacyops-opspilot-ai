@@ -138,7 +138,10 @@ export default function App() {
   >(async () => {});
 
   const voiceBridge = useVoiceBridge({
-    onFinalTranscript: (transcript, wasBargeIn) => {
+    onFinalTranscript: (transcript, wasBargeIn, transcribeMetrics) => {
+      if (transcribeMetrics) {
+        applyMetrics(transcribeMetrics);
+      }
       void sendCopilotQueryRef.current(transcript, wasBargeIn);
     },
     onSpeechInterrupted: markLatestAssistantInterrupted,
@@ -416,6 +419,8 @@ export default function App() {
           <VoiceWarRoomPanel
             messages={messages}
             voiceMode={voiceBridge.voiceMode}
+            isTranscribing={voiceBridge.isTranscribing}
+            recordingSeconds={voiceBridge.recordingSeconds}
             isThinking={isThinking}
             interimTranscript={voiceBridge.interimTranscript}
             speechError={voiceBridge.speechError}
@@ -425,7 +430,7 @@ export default function App() {
             onToggleDeepThinking={setDeepThinking}
             onStartSpeak={() => {
               voiceBridge.stopSpeaking(false);
-              voiceBridge.startListening(false);
+              void voiceBridge.startListening(false);
             }}
             onStopSpeak={voiceBridge.stopListening}
             onBargeIn={() => {

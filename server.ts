@@ -13,19 +13,98 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 
-function getAiClient(): GoogleGenAI {
+function getAiClient(apiVersion?: string): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY is not configured in environment secrets.');
   }
   return new GoogleGenAI({
     apiKey,
+    ...(apiVersion ? { apiVersion } : {}),
     httpOptions: {
       headers: {
         'User-Agent': 'aistudio-build',
       },
     },
   });
+}
+
+function isRetryableError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    msg.includes('503') ||
+    msg.includes('UNAVAILABLE') ||
+    msg.includes('overloaded') ||
+    msg.includes('high demand') ||
+    msg.includes('429') ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('500') ||
+    msg.includes('INTERNAL') ||
+    msg.includes('404') ||
+    msg.includes('NOT_FOUND')
+  );
+}
+
+function formatApiError(err: unknown, fallbackMessage: string): string {
+  const msg = err instanceof Error ? err.message : fallbackMessage;
+  if (msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('high demand')) {
+    return 'Gemini API is experiencing a brief high-demand spike (503). Please try again in a few seconds.';
+  }
+  if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
+    return 'Gemini API rate limit reached (429). Please wait a few seconds or select a paid API key in Settings > Secrets.';
+  }
+  if (msg.includes('403') || msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED')) {
+    return 'Gemini API key authentication failed. Please check GEMINI_API_KEY in Settings > Secrets.';
+  }
+  return msg;
+}
+
+interface ModelAttempt {
+  model: string;
+  apiVersion?: string;
+  configOverride?: Record<string, unknown>;
+}
+
+async function generateWithFallback(
+  contents: unknown,
+  baseConfig: Record<string, unknown> | undefined,
+  attempts: ModelAttempt[]
+) {
+  let lastError: unknown;
+
+  for (const attempt of attempts) {
+    const client = getAiClient(attempt.apiVersion);
+    const mergedConfig =
+      baseConfig || attempt.configOverride
+        ? { ...(baseConfig ?? {}), ...(attempt.configOverride ?? {}) }
+        : undefined;
+
+    for (let retry = 0; retry < 2; retry += 1) {
+      try {
+        const response = await client.models.generateContent({
+          model: attempt.model,
+          contents: contents as never,
+          ...(mergedConfig ? { config: mergedConfig } : {}),
+        });
+        return { response, modelUsed: attempt.model };
+      } catch (err: unknown) {
+        lastError = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        // If 404 NOT_FOUND on this model/version, immediately move to next model candidate
+        if (msg.includes('404') || msg.includes('NOT_FOUND')) {
+          break;
+        }
+        if (!isRetryableError(err)) {
+          throw err;
+        }
+        if (retry === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 400));
+        }
+      }
+    }
+  }
+
+  throw lastError ?? new Error('All Gemini model attempts failed.');
 }
 
 // Gemini Flash pricing estimates per 1M tokens for real-time ROI telemetry
@@ -139,7 +218,7 @@ STRICT RESPONSE & GOVERNANCE RULES:
       },
     ];
 
-    const config: Record<string, unknown> = {
+    const baseConfig: Record<string, unknown> = {
       systemInstruction,
       responseMimeType: 'application/json',
       responseSchema: {
@@ -162,15 +241,28 @@ STRICT RESPONSE & GOVERNANCE RULES:
       },
     };
 
-    config.thinkingConfig = {
-      thinkingLevel: deepThinking ? ThinkingLevel.HIGH : ThinkingLevel.LOW,
-    };
-
-    const response = await ai.models.generateContent({
-      model: modelName,
-      contents: conversationContents,
-      config,
-    });
+    const { response, modelUsed } = await generateWithFallback(
+      conversationContents,
+      baseConfig,
+      [
+        {
+          model: 'gemini-4-hydrogen',
+          configOverride: {
+            thinkingConfig: {
+              thinkingLevel: deepThinking ? ThinkingLevel.HIGH : ThinkingLevel.LOW,
+            },
+          },
+        },
+        {
+          model: 'gemini-3.1-flash-lite',
+          configOverride: {
+            thinkingConfig: {
+              thinkingLevel: deepThinking ? ThinkingLevel.HIGH : ThinkingLevel.MINIMAL,
+            },
+          },
+        },
+      ]
+    );
 
     const latencyMs = Date.now() - startTime;
     const rawText = (response.text ?? '').trim();
@@ -209,19 +301,20 @@ STRICT RESPONSE & GOVERNANCE RULES:
       ticketAction: shouldConfirmTicket ? 'CONFIRM_TICKET' : 'NONE',
       confirmedTicketId: shouldConfirmTicket ? INITIAL_DRAFT_TICKET.ticketId : undefined,
       confirmedAt,
-      modelUsed: modelName,
+      modelUsed,
       metrics: computeMetrics(response.usageMetadata, latencyMs),
     });
   } catch (err: unknown) {
-    const errorMessage =
-      err instanceof Error ? err.message : 'Unexpected Gemini API error.';
-    console.error('[api/copilot/turn]', errorMessage);
-    const status = errorMessage.includes('429') || errorMessage.includes('RESOURCE_EXHAUSTED')
-      ? 429
-      : errorMessage.includes('403') || errorMessage.includes('API_KEY')
-        ? 403
-        : 500;
-    res.status(status).json({ error: errorMessage });
+    const rawMsg = err instanceof Error ? err.message : 'Unexpected Gemini API error.';
+    console.error('[api/copilot/turn]', rawMsg);
+    const status = rawMsg.includes('503') || rawMsg.includes('UNAVAILABLE')
+      ? 503
+      : rawMsg.includes('429') || rawMsg.includes('RESOURCE_EXHAUSTED')
+        ? 429
+        : rawMsg.includes('403') || rawMsg.includes('API_KEY')
+          ? 403
+          : 500;
+    res.status(status).json({ error: formatApiError(err, 'Unexpected Gemini API error.') });
   }
 });
 
@@ -245,9 +338,6 @@ app.post('/api/copilot/analyze-image', async (req, res) => {
       return;
     }
 
-    const ai = getAiClient();
-    const modelName = 'gemini-4-hydrogen';
-
     const cleanBase64 = imageBase64.includes(',')
       ? imageBase64.split(',')[1]
       : imageBase64;
@@ -265,9 +355,8 @@ Return JSON with:
 - matchedSop: matched runbook ID or "Custom Inspection".
 `.trim();
 
-    const response = await ai.models.generateContent({
-      model: modelName,
-      contents: {
+    const { response, modelUsed } = await generateWithFallback(
+      {
         parts: [
           {
             inlineData: {
@@ -282,7 +371,7 @@ Return JSON with:
           },
         ],
       },
-      config: {
+      {
         systemInstruction,
         responseMimeType: 'application/json',
         responseSchema: {
@@ -298,7 +387,11 @@ Return JSON with:
           required: ['spokenReply', 'extractedSignals', 'matchedSop'],
         },
       },
-    });
+      [
+        { model: 'gemini-4-hydrogen' },
+        { model: 'gemini-3.1-flash-lite' },
+      ]
+    );
 
     const latencyMs = Date.now() - startTime;
     const rawText = (response.text ?? '').trim();
@@ -322,14 +415,14 @@ Return JSON with:
       spokenReply: parsed.spokenReply?.trim() || 'Image inspection completed.',
       extractedSignals: parsed.extractedSignals ?? [],
       matchedSop: parsed.matchedSop ?? 'SOP-APP-204',
-      modelUsed: modelName,
+      modelUsed,
       metrics: computeMetrics(response.usageMetadata, latencyMs),
     });
   } catch (err: unknown) {
-    const errorMessage =
-      err instanceof Error ? err.message : 'Unexpected image analysis error.';
-    console.error('[api/copilot/analyze-image]', errorMessage);
-    res.status(500).json({ error: errorMessage });
+    const rawMsg = err instanceof Error ? err.message : 'Unexpected image analysis error.';
+    console.error('[api/copilot/analyze-image]', rawMsg);
+    const status = rawMsg.includes('503') || rawMsg.includes('UNAVAILABLE') ? 503 : 500;
+    res.status(status).json({ error: formatApiError(err, 'Unexpected image analysis error.') });
   }
 });
 
@@ -342,9 +435,6 @@ app.post('/api/copilot/executive-update', async (req, res) => {
       recentContext?: string;
     };
 
-    const ai = getAiClient();
-    const modelName = 'gemini-4-hydrogen';
-
     const prompt = `
 Generate a crisp, plain-business-language Executive Stakeholder Update for leadership about the active synthetic incident.
 Avoid low-level jargon; clearly state business impact (~1,500 employees, 45-min SLA window), what happened safely (zero erroneous disbursements), active remediation, and ticket status (${ticketConfirmed ? `Confirmed and tracked under ${confirmedTicketId || INITIAL_DRAFT_TICKET.ticketId}` : 'Draft P2 ticket prepared and awaiting operator confirmation'}).
@@ -354,11 +444,9 @@ Ground strictly in:
 ${GROUNDED_KB_PROMPT}
 `.trim();
 
-    const response = await ai.models.generateContent({
-      model: modelName,
-      contents: prompt,
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+    const { response, modelUsed } = await generateWithFallback(
+      prompt,
+      {
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,
@@ -369,7 +457,14 @@ ${GROUNDED_KB_PROMPT}
           required: ['subject', 'body'],
         },
       },
-    });
+      [
+        {
+          model: 'gemini-4-hydrogen',
+          configOverride: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } },
+        },
+        { model: 'gemini-3.1-flash-lite' },
+      ]
+    );
 
     const latencyMs = Date.now() - startTime;
     const parsed = JSON.parse((response.text ?? '{}').trim()) as {
@@ -380,14 +475,76 @@ ${GROUNDED_KB_PROMPT}
     res.json({
       subject: parsed.subject?.trim() || 'P2 Operations Advisory: Payroll Batch Delay (APP-204)',
       body: parsed.body?.trim() || '',
-      modelUsed: modelName,
+      modelUsed,
       metrics: computeMetrics(response.usageMetadata, latencyMs),
     });
   } catch (err: unknown) {
-    const errorMessage =
-      err instanceof Error ? err.message : 'Failed to refresh executive update.';
-    console.error('[api/copilot/executive-update]', errorMessage);
-    res.status(500).json({ error: errorMessage });
+    const rawMsg = err instanceof Error ? err.message : 'Failed to refresh executive update.';
+    console.error('[api/copilot/executive-update]', rawMsg);
+    const status = rawMsg.includes('503') || rawMsg.includes('UNAVAILABLE') ? 503 : 500;
+    res.status(status).json({ error: formatApiError(err, 'Failed to refresh executive update.') });
+  }
+});
+
+app.post('/api/copilot/transcribe', async (req, res) => {
+  const startTime = Date.now();
+  try {
+    const { audioBase64, mimeType } = req.body as {
+      audioBase64?: string;
+      mimeType?: string;
+    };
+
+    if (!audioBase64 || typeof audioBase64 !== 'string') {
+      res.status(400).json({ error: 'audioBase64 is required.' });
+      return;
+    }
+
+    const cleanBase64 = audioBase64.includes(',')
+      ? audioBase64.split(',')[1]
+      : audioBase64;
+    const rawMime = (mimeType || 'audio/webm').split(';')[0].trim();
+    const supportedMime = rawMime.startsWith('audio/') ? rawMime : 'audio/webm';
+
+    const transcribeContents = {
+      parts: [
+        {
+          inlineData: {
+            mimeType: supportedMime,
+            data: cleanBase64,
+          },
+        },
+        {
+          text: 'Transcribe this spoken voice query accurately into plain text. Return only the spoken words with no extra commentary, timestamps, quotes, or formatting. If no intelligible speech is present, return an empty string. Domain terms may include PAYROLL_BATCH_17, APP-204, SOP-APP-204, GROSS_COMP, Record 1042, P2 ticket, ServiceNow, MTTR.',
+        },
+      ],
+    };
+
+    const { response, modelUsed } = await generateWithFallback(
+      transcribeContents,
+      undefined,
+      [
+        { model: 'gemini-3.1-flash-lite' },
+        {
+          model: 'gemini-4-hydrogen',
+          configOverride: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } },
+        },
+        { model: 'gemini-3.5-transcribe', apiVersion: 'v1beta' },
+      ]
+    );
+
+    const latencyMs = Date.now() - startTime;
+    const transcript = (response.text ?? '').trim();
+
+    res.json({
+      transcript,
+      modelUsed,
+      metrics: computeMetrics(response.usageMetadata, latencyMs),
+    });
+  } catch (err: unknown) {
+    const rawMsg = err instanceof Error ? err.message : 'Voice transcription failed.';
+    console.error('[api/copilot/transcribe]', rawMsg);
+    const status = rawMsg.includes('503') || rawMsg.includes('UNAVAILABLE') ? 503 : 500;
+    res.status(status).json({ error: formatApiError(err, 'Voice transcription failed.') });
   }
 });
 
@@ -395,7 +552,7 @@ async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);

@@ -1,57 +1,54 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-interface SpeechRecognitionAlternativeLike {
-  transcript: string;
-  confidence: number;
-}
-
-interface SpeechRecognitionResultLike {
-  isFinal: boolean;
-  length: number;
-  [index: number]: SpeechRecognitionAlternativeLike;
-}
-
-interface SpeechRecognitionEventLike {
-  resultIndex: number;
-  results: {
-    length: number;
-    [index: number]: SpeechRecognitionResultLike;
-  };
-}
-
-interface SpeechRecognitionErrorEventLike {
-  error: string;
-  message?: string;
-}
-
-interface SpeechRecognitionLike {
-  lang: string;
-  continuous: boolean;
-  interimResults: boolean;
-  maxAlternatives: number;
-  onstart: (() => void) | null;
-  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
-  onerror: ((event: SpeechRecognitionErrorEventLike) => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-  abort: () => void;
-}
-
-type SpeechRecognitionConstructor = new () => SpeechRecognitionLike;
-
-declare global {
-  interface Window {
-    SpeechRecognition?: SpeechRecognitionConstructor;
-    webkitSpeechRecognition?: SpeechRecognitionConstructor;
-  }
-}
-
 export type VoiceMode = 'idle' | 'listening' | 'speaking';
 
+export interface TranscribeMetrics {
+  promptTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  costUsd: number;
+  latencyMs: number;
+}
+
 interface UseVoiceBridgeOptions {
-  onFinalTranscript: (transcript: string, wasBargeIn: boolean) => void;
+  onFinalTranscript: (
+    transcript: string,
+    wasBargeIn: boolean,
+    transcribeMetrics?: TranscribeMetrics
+  ) => void;
   onSpeechInterrupted?: () => void;
+}
+
+function pickSupportedAudioMimeType(): string {
+  if (typeof MediaRecorder === 'undefined') return 'audio/webm';
+  const candidates = [
+    'audio/webm;codecs=opus',
+    'audio/webm',
+    'audio/mp4',
+    'audio/ogg;codecs=opus',
+    'audio/ogg',
+  ];
+  for (const mime of candidates) {
+    if (MediaRecorder.isTypeSupported(mime)) {
+      return mime;
+    }
+  }
+  return '';
+}
+
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      if (typeof reader.result === 'string') {
+        resolve(reader.result);
+      } else {
+        reject(new Error('Failed to encode audio clip.'));
+      }
+    };
+    reader.onerror = () => reject(new Error('Audio file read error.'));
+    reader.readAsDataURL(blob);
+  });
 }
 
 export function useVoiceBridge({
@@ -59,17 +56,28 @@ export function useVoiceBridge({
   onSpeechInterrupted,
 }: UseVoiceBridgeOptions) {
   const [isListening, setIsListening] = useState(false);
+  const [isTranscribing, setIsTranscribing] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [interimTranscript, setInterimTranscript] = useState('');
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [speechError, setSpeechError] = useState<string | null>(null);
   const [voiceOutputEnabled, setVoiceOutputEnabled] = useState(true);
   const [speechPulse, setSpeechPulse] = useState(0);
 
-  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioContextRef = useRef<AudioContext | null>(null);
+  const rafRef = useRef<number>(0);
+  const timerIntervalRef = useRef<number | null>(null);
+  const chunksRef = useRef<Blob[]>([]);
   const isSpeakingRef = useRef(false);
+  const isListeningRef = useRef(false);
   const bargeInActiveRef = useRef(false);
-  const finalizedRef = useRef(false);
-  const latestTranscriptRef = useRef('');
+  const speechDetectedRef = useRef(false);
+  const speechStartTimeRef = useRef(0);
+  const lastVoiceTimeRef = useRef(0);
+  const recordStartTimeRef = useRef(0);
+
   const onFinalTranscriptRef = useRef(onFinalTranscript);
   const onSpeechInterruptedRef = useRef(onSpeechInterrupted);
 
@@ -81,12 +89,31 @@ export function useVoiceBridge({
     onSpeechInterruptedRef.current = onSpeechInterrupted;
   }, [onSpeechInterrupted]);
 
-  const sttSupported =
-    typeof window !== 'undefined' &&
-    Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
-
   const ttsSupported =
     typeof window !== 'undefined' && 'speechSynthesis' in window;
+
+  const cleanupAudioResources = useCallback(() => {
+    if (rafRef.current) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = 0;
+    }
+    if (timerIntervalRef.current !== null) {
+      window.clearInterval(timerIntervalRef.current);
+      timerIntervalRef.current = null;
+    }
+    if (audioContextRef.current) {
+      audioContextRef.current.close().catch(() => {});
+      audioContextRef.current = null;
+    }
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((track) => track.stop());
+      mediaStreamRef.current = null;
+    }
+    isListeningRef.current = false;
+    setIsListening(false);
+    setRecordingSeconds(0);
+    setSpeechPulse(0);
+  }, []);
 
   const stopSpeaking = useCallback((markInterrupted = false) => {
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -103,128 +130,245 @@ export function useVoiceBridge({
   }, []);
 
   const stopListening = useCallback(() => {
-    if (recognitionRef.current) {
+    const recorder = mediaRecorderRef.current;
+    if (recorder && recorder.state !== 'inactive') {
       try {
-        recognitionRef.current.stop();
+        recorder.stop();
       } catch {
-        // Ignore stop errors if already ended
+        cleanupAudioResources();
       }
+    } else {
+      cleanupAudioResources();
     }
-    setIsListening(false);
-  }, []);
+  }, [cleanupAudioResources]);
+
+  const transcribeRecordedAudio = useCallback(
+    async (audioBlob: Blob, mimeType: string, wasBargeIn: boolean) => {
+      if (audioBlob.size < 600) {
+        setSpeechError(
+          'Audio clip was too short. Hold and speak a full sentence, then pause or click Stop & Send.'
+        );
+        return;
+      }
+
+      setIsTranscribing(true);
+      setInterimTranscript('Transcribing your voice via Gemini...');
+
+      try {
+        const audioBase64 = await blobToBase64(audioBlob);
+        const res = await fetch('/api/copilot/transcribe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            audioBase64,
+            mimeType: mimeType || audioBlob.type || 'audio/webm',
+          }),
+        });
+
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || `Transcription failed (${res.status})`);
+        }
+
+        const transcript = (data.transcript ?? '').trim();
+        if (!transcript) {
+          setSpeechError(
+            'Could not detect clear speech in that recording. Please speak closer to your microphone or click a sample prompt.'
+          );
+          return;
+        }
+
+        onFinalTranscriptRef.current(transcript, wasBargeIn, data.metrics);
+      } catch (err: unknown) {
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'Unable to transcribe microphone audio.';
+        setSpeechError(`Voice transcription error: ${message}`);
+      } finally {
+        setIsTranscribing(false);
+        setInterimTranscript('');
+      }
+    },
+    []
+  );
 
   const startListening = useCallback(
-    (isBargeIn = false) => {
+    async (isBargeIn = false) => {
       setSpeechError(null);
 
-      if (!sttSupported) {
+      if (isListeningRef.current) {
+        stopListening();
+        return true;
+      }
+
+      if (
+        typeof navigator === 'undefined' ||
+        !navigator.mediaDevices ||
+        !navigator.mediaDevices.getUserMedia ||
+        typeof MediaRecorder === 'undefined'
+      ) {
         setSpeechError(
-          'Browser SpeechRecognition is unavailable here. Use the sample prompt chips or type below to test the full flow.'
+          'Microphone recording is unavailable in this browser context. Use the quick sample voice chips or type below.'
         );
         return false;
       }
 
-      const RecognitionCtor =
-        window.SpeechRecognition || window.webkitSpeechRecognition;
-      if (!RecognitionCtor) return false;
-
-      if (recognitionRef.current) {
-        try {
-          recognitionRef.current.abort();
-        } catch {
-          // Ignore abort errors
-        }
-      }
-
-      bargeInActiveRef.current = isBargeIn;
-      finalizedRef.current = false;
-      latestTranscriptRef.current = '';
-      setInterimTranscript('');
-
-      const recognition = new RecognitionCtor();
-      recognition.lang = 'en-US';
-      recognition.continuous = false;
-      recognition.interimResults = true;
-      recognition.maxAlternatives = 1;
-
-      recognition.onstart = () => {
-        setIsListening(true);
-        setSpeechPulse(0.65);
-      };
-
-      recognition.onresult = (event: SpeechRecognitionEventLike) => {
-        let finalChunk = '';
-        let interimChunk = '';
-
-        for (let i = event.resultIndex; i < event.results.length; i += 1) {
-          const result = event.results[i];
-          const text = result[0]?.transcript ?? '';
-          if (result.isFinal) {
-            finalChunk += text;
-          } else {
-            interimChunk += text;
-          }
-        }
-
-        const combined = (finalChunk || interimChunk).trim();
-        latestTranscriptRef.current = combined;
-        setInterimTranscript(combined);
-        setSpeechPulse(Math.min(1, 0.45 + (combined.length % 12) * 0.05));
-
-        if (finalChunk.trim() && !finalizedRef.current) {
-          finalizedRef.current = true;
-          const wasBargeIn = bargeInActiveRef.current;
-          bargeInActiveRef.current = false;
-          setInterimTranscript('');
-          setIsListening(false);
-          onFinalTranscriptRef.current(finalChunk.trim(), wasBargeIn);
-        }
-      };
-
-      recognition.onerror = (event: SpeechRecognitionErrorEventLike) => {
-        setIsListening(false);
-        setInterimTranscript('');
-        if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
-          setSpeechError(
-            'Microphone access was blocked. Allow microphone access or use the quick sample voice chips below.'
-          );
-        } else if (event.error === 'no-speech') {
-          setSpeechError('No speech detected. Click Speak to Copilot and try again.');
-        } else if (event.error !== 'aborted') {
-          setSpeechError(`Voice capture error (${event.error}). You can also use the prompt chips below.`);
-        }
-      };
-
-      recognition.onend = () => {
-        setIsListening(false);
-        setSpeechPulse(0);
-        if (!finalizedRef.current && latestTranscriptRef.current.trim()) {
-          finalizedRef.current = true;
-          const captured = latestTranscriptRef.current.trim();
-          const wasBargeIn = bargeInActiveRef.current;
-          bargeInActiveRef.current = false;
-          setInterimTranscript('');
-          onFinalTranscriptRef.current(captured, wasBargeIn);
-        }
-      };
-
-      recognitionRef.current = recognition;
       try {
-        recognition.start();
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+
+        mediaStreamRef.current = stream;
+        bargeInActiveRef.current = isBargeIn;
+        chunksRef.current = [];
+        speechDetectedRef.current = false;
+        speechStartTimeRef.current = 0;
+        const now = performance.now();
+        recordStartTimeRef.current = now;
+        lastVoiceTimeRef.current = now;
+
+        const chosenMime = pickSupportedAudioMimeType();
+        const recorder = chosenMime
+          ? new MediaRecorder(stream, { mimeType: chosenMime })
+          : new MediaRecorder(stream);
+
+        mediaRecorderRef.current = recorder;
+
+        recorder.ondataavailable = (event: BlobEvent) => {
+          if (event.data && event.data.size > 0) {
+            chunksRef.current.push(event.data);
+          }
+        };
+
+        recorder.onstop = () => {
+          const capturedChunks = [...chunksRef.current];
+          const wasBargeIn = bargeInActiveRef.current;
+          const mimeType = recorder.mimeType || chosenMime || 'audio/webm';
+          chunksRef.current = [];
+          bargeInActiveRef.current = false;
+          mediaRecorderRef.current = null;
+          cleanupAudioResources();
+
+          if (capturedChunks.length > 0) {
+            const blob = new Blob(capturedChunks, { type: mimeType });
+            void transcribeRecordedAudio(blob, mimeType, wasBargeIn);
+          }
+        };
+
+        recorder.onerror = () => {
+          cleanupAudioResources();
+          setSpeechError(
+            'Microphone capture encountered an error. Please try again or use a sample prompt chip.'
+          );
+        };
+
+        // Real-time Web Audio AnalyserNode for live mic waveform + auto-silence end detection
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext })
+            .webkitAudioContext;
+
+        if (AudioCtx) {
+          const audioCtx = new AudioCtx();
+          audioContextRef.current = audioCtx;
+          const source = audioCtx.createMediaStreamSource(stream);
+          const analyser = audioCtx.createAnalyser();
+          analyser.fftSize = 1024;
+          source.connect(analyser);
+
+          const dataArray = new Uint8Array(analyser.fftSize);
+
+          const monitorAudio = () => {
+            if (!isListeningRef.current) return;
+
+            analyser.getByteTimeDomainData(dataArray);
+            let sumSquares = 0;
+            for (let i = 0; i < dataArray.length; i += 1) {
+              const normalized = (dataArray[i] - 128) / 128;
+              sumSquares += normalized * normalized;
+            }
+            const rms = Math.sqrt(sumSquares / dataArray.length);
+            const scaledLevel = Math.min(1, rms * 6.5);
+            setSpeechPulse(scaledLevel);
+
+            const currentTime = performance.now();
+            const elapsedMs = currentTime - recordStartTimeRef.current;
+
+            if (rms > 0.022) {
+              if (!speechStartTimeRef.current) {
+                speechStartTimeRef.current = currentTime;
+              } else if (currentTime - speechStartTimeRef.current > 220) {
+                speechDetectedRef.current = true;
+              }
+              lastVoiceTimeRef.current = currentTime;
+            }
+
+            const silenceDurationMs = currentTime - lastVoiceTimeRef.current;
+            const shouldAutoStopSilence =
+              speechDetectedRef.current &&
+              elapsedMs > 1200 &&
+              silenceDurationMs > 1650;
+            const reachedMaxCap = elapsedMs > 20000;
+
+            if (shouldAutoStopSilence || reachedMaxCap) {
+              stopListening();
+              return;
+            }
+
+            rafRef.current = requestAnimationFrame(monitorAudio);
+          };
+
+          isListeningRef.current = true;
+          setIsListening(true);
+          setInterimTranscript(
+            isBargeIn
+              ? 'Barge-in active — speak now (auto-sends on pause or click Stop & Send)'
+              : 'Microphone live — speak now (auto-sends on pause or click Stop & Send)'
+          );
+          rafRef.current = requestAnimationFrame(monitorAudio);
+        } else {
+          isListeningRef.current = true;
+          setIsListening(true);
+          setInterimTranscript('Microphone live — click Stop & Send when finished');
+        }
+
+        timerIntervalRef.current = window.setInterval(() => {
+          setRecordingSeconds((prev) => prev + 1);
+        }, 1000);
+
+        recorder.start(250);
         return true;
-      } catch {
-        setSpeechError('Could not start microphone capture. Try clicking again or use a prompt chip.');
-        setIsListening(false);
+      } catch (err: unknown) {
+        cleanupAudioResources();
+        const errName = err instanceof DOMException ? err.name : '';
+        if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+          setSpeechError(
+            'Microphone permission was denied. Allow microphone access in your browser bar (or iframe permissions) and try again.'
+          );
+        } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+          setSpeechError(
+            'No microphone device was found. Connect a microphone or use the quick sample voice chips below.'
+          );
+        } else {
+          setSpeechError(
+            'Could not access microphone. Check browser mic permissions or use the quick sample voice chips below.'
+          );
+        }
         return false;
       }
     },
-    [sttSupported]
+    [cleanupAudioResources, stopListening, transcribeRecordedAudio]
   );
 
-  // Primary hackathon feature: Live Mid-Sentence Barge-In
+  // Live Mid-Sentence Barge-In: immediately halts TTS mid-word and opens real mic recording
   const triggerBargeIn = useCallback(() => {
     stopSpeaking(true);
-    return startListening(true);
+    void startListening(true);
   }, [startListening, stopSpeaking]);
 
   const speakText = useCallback(
@@ -286,18 +430,22 @@ export function useVoiceBridge({
 
   useEffect(() => {
     return () => {
-      if (recognitionRef.current) {
+      const recorder = mediaRecorderRef.current;
+      if (recorder && recorder.state !== 'inactive') {
         try {
-          recognitionRef.current.abort();
+          recorder.ondataavailable = null;
+          recorder.onstop = null;
+          recorder.stop();
         } catch {
-          // Ignore cleanup errors
+          // Ignore unmount errors
         }
       }
+      cleanupAudioResources();
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         window.speechSynthesis.cancel();
       }
     };
-  }, []);
+  }, [cleanupAudioResources]);
 
   const voiceMode: VoiceMode = isListening
     ? 'listening'
@@ -308,11 +456,12 @@ export function useVoiceBridge({
   return {
     voiceMode,
     isListening,
+    isTranscribing,
     isSpeaking,
+    recordingSeconds,
     interimTranscript,
     speechError,
     clearSpeechError: () => setSpeechError(null),
-    sttSupported,
     ttsSupported,
     voiceOutputEnabled,
     setVoiceOutputEnabled,

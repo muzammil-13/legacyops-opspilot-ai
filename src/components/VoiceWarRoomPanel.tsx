@@ -33,6 +33,8 @@ export interface TranscriptMessage {
 interface VoiceWarRoomPanelProps {
   messages: TranscriptMessage[];
   voiceMode: VoiceMode;
+  isTranscribing: boolean;
+  recordingSeconds: number;
   isThinking: boolean;
   interimTranscript: string;
   speechError: string | null;
@@ -52,6 +54,8 @@ interface VoiceWarRoomPanelProps {
 export function VoiceWarRoomPanel({
   messages,
   voiceMode,
+  isTranscribing,
+  recordingSeconds,
   isThinking,
   interimTranscript,
   speechError,
@@ -98,14 +102,16 @@ export function VoiceWarRoomPanel({
 
   const statusLabel =
     voiceMode === 'listening'
-      ? 'Listening to operator microphone'
-      : voiceMode === 'speaking'
-        ? 'Copilot speaking — Barge-In armed'
-        : isThinking
-          ? deepThinking
-            ? 'Deep reasoning active (High Thinking)'
-            : 'Querying grounded runbook via Gemini'
-          : 'War-Room voice bridge ready';
+      ? `Listening to microphone (${recordingSeconds}s) — speak now`
+      : isTranscribing
+        ? 'Transcribing operator voice via Gemini'
+        : voiceMode === 'speaking'
+          ? 'Copilot speaking — Barge-In armed'
+          : isThinking
+            ? deepThinking
+              ? 'Deep reasoning active (High Thinking)'
+              : 'Querying grounded runbook via Gemini'
+            : 'War-Room voice bridge ready';
 
   return (
     <section className="flex min-h-[640px] flex-col rounded-xl border border-slate-800 bg-[#111827] lg:h-[calc(100vh-164px)] lg:min-h-[680px]">
@@ -153,14 +159,23 @@ export function VoiceWarRoomPanel({
       <div className="border-b border-slate-800/90 bg-[#0D1424] px-5 py-4">
         <VoiceWaveform
           voiceMode={voiceMode}
-          isThinking={isThinking}
+          isThinking={isThinking || isTranscribing}
           speechPulse={speechPulse}
         />
 
         {interimTranscript && (
-          <div className="mt-2 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-200">
-            <span className="font-medium text-sky-400">Live capture: </span>
-            {interimTranscript}
+          <div className="mt-2 flex items-center justify-between gap-3 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-200">
+            <div>
+              <span className="font-medium text-sky-400">
+                {isTranscribing ? 'Voice Transcription: ' : 'Live Mic Active: '}
+              </span>
+              {interimTranscript}
+            </div>
+            {voiceMode === 'listening' && (
+              <span className="font-mono text-[11px] text-sky-300 tabular-nums shrink-0">
+                0:{String(recordingSeconds).padStart(2, '0')}
+              </span>
+            )}
           </div>
         )}
 
@@ -179,7 +194,7 @@ export function VoiceWarRoomPanel({
             <button
               type="button"
               onClick={onStartSpeak}
-              disabled={isThinking}
+              disabled={isThinking || isTranscribing}
               className={`inline-flex h-11 items-center gap-2 rounded-lg px-5 text-sm font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 whitespace-nowrap shrink-0 disabled:opacity-50 ${
                 voiceMode === 'speaking'
                   ? 'border border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800'
@@ -187,7 +202,7 @@ export function VoiceWarRoomPanel({
               }`}
             >
               <Mic className="h-4 w-4" aria-hidden="true" />
-              <span>Speak to Copilot</span>
+              <span>{isTranscribing ? 'Transcribing...' : 'Speak to Copilot'}</span>
             </button>
           )}
 

@@ -63,8 +63,9 @@ export function VoiceWaveform({
 
         let scaleY = 0.14;
         if (voiceMode === 'listening') {
-          const wave = Math.abs(Math.sin(phase + index * 0.42)) * 0.72 + Math.abs(Math.cos(phase * 0.7 - index * 0.25)) * 0.28;
-          scaleY = Math.max(0.18, envelope * (0.28 + wave * (0.55 + speechPulse * 0.35)));
+          const wave = Math.abs(Math.sin(phase + index * 0.48)) * 0.65 + Math.abs(Math.cos(phase * 0.8 - index * 0.25)) * 0.35;
+          const liveGain = 0.12 + speechPulse * 0.88;
+          scaleY = Math.max(0.14, Math.min(1, envelope * liveGain * (0.45 + wave * 0.65)));
         } else if (voiceMode === 'speaking') {
           const wave = Math.abs(Math.sin(phase * 1.15 + index * 0.36)) * 0.65 + Math.abs(Math.sin(phase * 0.6 - index * 0.52)) * 0.35;
           scaleY = Math.max(0.2, envelope * (0.3 + wave * (0.52 + speechPulse * 0.4)));
