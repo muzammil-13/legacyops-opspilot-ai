@@ -106,7 +106,7 @@ app.post('/api/copilot/turn', async (req, res) => {
     }
 
     const ai = getAiClient();
-    const modelName = deepThinking ? 'gemini-4-hydrogen' : 'gemini-2.5-flash';
+    const modelName = 'gemini-4-hydrogen';
 
     const governanceStateNote = ticketConfirmed
       ? `TICKET STATUS: CONFIRMED & LOGGED as ${INITIAL_DRAFT_TICKET.ticketId}. Do NOT ask to submit it again.`
@@ -162,9 +162,9 @@ STRICT RESPONSE & GOVERNANCE RULES:
       },
     };
 
-    if (deepThinking) {
-      config.thinkingConfig = { thinkingLevel: ThinkingLevel.HIGH };
-    }
+    config.thinkingConfig = {
+      thinkingLevel: deepThinking ? ThinkingLevel.HIGH : ThinkingLevel.LOW,
+    };
 
     const response = await ai.models.generateContent({
       model: modelName,
@@ -343,7 +343,7 @@ app.post('/api/copilot/executive-update', async (req, res) => {
     };
 
     const ai = getAiClient();
-    const modelName = 'gemini-2.5-flash';
+    const modelName = 'gemini-4-hydrogen';
 
     const prompt = `
 Generate a crisp, plain-business-language Executive Stakeholder Update for leadership about the active synthetic incident.
@@ -358,6 +358,7 @@ ${GROUNDED_KB_PROMPT}
       model: modelName,
       contents: prompt,
       config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,
