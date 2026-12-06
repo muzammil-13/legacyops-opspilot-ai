@@ -1,0 +1,6 @@
+{
+  "name": "LegacyOps / OpsPilot AI",
+  "description": "Voice-Powered Enterprise Incident & Knowledge Assistant with live mid-sentence barge-in, human-confirmed ticket governance, and real-time per-incident ROI telemetry.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
